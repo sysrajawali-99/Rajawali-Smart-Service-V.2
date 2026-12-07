@@ -2636,6 +2636,17 @@ export const CleaningProvider: React.FC<{ children: React.ReactNode }> = ({ chil
               setUserRole(res.user.role);
               localStorage.setItem('sco_role', res.user.role);
             }
+            if (res.user.id) {
+              setUsers((prev) => {
+                const idx = prev.findIndex((u) => u.id === res.user.id);
+                if (idx >= 0) {
+                  const next = [...prev];
+                  next[idx] = { ...next[idx], ...res.user };
+                  return next;
+                }
+                return [...prev, res.user];
+              });
+            }
           }
         })
         .catch(() => {});
@@ -2702,7 +2713,8 @@ export const CleaningProvider: React.FC<{ children: React.ReactNode }> = ({ chil
 
         let nextProjId = '';
         if (isUserAdmin) {
-          nextProjId = compProjects[0]?.id || '';
+          const assignedMatch = userProjs.length > 0 ? compProjects.find((p) => userProjs.includes(p.id)) : undefined;
+          nextProjId = assignedMatch?.id || userProjs[0] || compProjects[0]?.id || '';
         } else if (Array.isArray(apiRes.user.assignedProjectIds)) {
           const allowedMatch = compProjects.find((p) => userProjs.includes(p.id));
           nextProjId = allowedMatch?.id || userProjs[0] || '';
@@ -2791,7 +2803,8 @@ export const CleaningProvider: React.FC<{ children: React.ReactNode }> = ({ chil
 
     let nextProjId = '';
     if (isUserAdmin) {
-      nextProjId = compProjects[0]?.id || '';
+      const assignedMatch = userProjs.length > 0 ? compProjects.find((p) => userProjs.includes(p.id)) : undefined;
+      nextProjId = assignedMatch?.id || userProjs[0] || compProjects[0]?.id || '';
     } else if (Array.isArray(matchedUser.assignedProjectIds)) {
       const allowedMatch = compProjects.find((p) => userProjs.includes(p.id));
       nextProjId = allowedMatch?.id || userProjs[0] || '';
@@ -2856,7 +2869,8 @@ export const CleaningProvider: React.FC<{ children: React.ReactNode }> = ({ chil
 
         let nextProjId = '';
         if (isUserAdmin) {
-          nextProjId = compProjects[0]?.id || '';
+          const assignedMatch = userProjs.length > 0 ? compProjects.find((p) => userProjs.includes(p.id)) : undefined;
+          nextProjId = assignedMatch?.id || userProjs[0] || compProjects[0]?.id || '';
         } else if (Array.isArray(apiRes.user.assignedProjectIds)) {
           const allowedMatch = compProjects.find((p) => userProjs.includes(p.id));
           nextProjId = allowedMatch?.id || userProjs[0] || '';
@@ -2906,7 +2920,8 @@ export const CleaningProvider: React.FC<{ children: React.ReactNode }> = ({ chil
 
     let nextProjId = '';
     if (isUserAdmin) {
-      nextProjId = compProjects[0]?.id || '';
+      const assignedMatch = userProjs.length > 0 ? compProjects.find((p) => userProjs.includes(p.id)) : undefined;
+      nextProjId = assignedMatch?.id || userProjs[0] || compProjects[0]?.id || '';
     } else if (Array.isArray(matchedUser.assignedProjectIds)) {
       const allowedMatch = compProjects.find((p) => userProjs.includes(p.id));
       nextProjId = allowedMatch?.id || userProjs[0] || '';
@@ -3598,15 +3613,23 @@ export const CleaningProvider: React.FC<{ children: React.ReactNode }> = ({ chil
 
   const getProjectShifts = (targetProjectId?: string): Shift[] => {
     const pId = targetProjectId || safeActiveProjectId;
+    if (!pId) return [];
     const proj = projects.find((p) => p.id === pId);
     if (proj && Array.isArray(proj.shiftIds) && proj.shiftIds.length > 0) {
-      const filtered = shifts.filter(
-        (s) => proj.shiftIds!.includes(s.id) || s.projectId === pId || (s.projectIds && s.projectIds.includes(pId))
+      const strictlyAssigned = shifts.filter((s) => proj.shiftIds!.includes(s.id));
+      if (strictlyAssigned.length > 0) return strictlyAssigned;
+      const projectBound = shifts.filter(
+        (s) => s.projectId === pId || (s.projectIds && s.projectIds.includes(pId))
       );
-      if (filtered.length > 0) return filtered;
+      if (projectBound.length > 0) return projectBound;
     }
-    // Jika belum dibatasi atau shift yang ditentukan tidak ditemukan, kembalikan shift yang relevan
-    return shifts.filter((s) => !s.projectId || s.projectId === pId);
+    // Jika proyek belum mengatur shiftIds, tampilkan shift milik proyek ini atau shift global tanpa projectId
+    return shifts.filter(
+      (s) =>
+        s.projectId === pId ||
+        (s.projectIds && s.projectIds.includes(pId)) ||
+        (!s.projectId && (!s.projectIds || s.projectIds.length === 0))
+    );
   };
 
   const syncCleanerForAssignedPetugas = (user: AppUser, targetProjIds: string[]) => {
@@ -4449,7 +4472,11 @@ export const CleaningProvider: React.FC<{ children: React.ReactNode }> = ({ chil
 
   const buildDailyChecklistObject = (projectId: string, locationId: string, date: string): DailyAreaChecklist => {
     const location = checklistLocations.find((l) => l.id === locationId);
-    const category = location?.category || 'toilet';
+    const matchedArea = !location ? areas.find((a) => a.id === locationId) : undefined;
+    const category =
+      location?.category ||
+      (matchedArea ? mapAreaTypeToChecklistCategory(matchedArea.type, matchedArea.name) : 'toilet');
+    const locationName = location?.name || matchedArea?.name || 'Area';
     const compId = getProjectCompanyId(projectId);
     return {
       id: `dchk-${projectId}-${locationId}-${date}`,
@@ -4457,7 +4484,7 @@ export const CleaningProvider: React.FC<{ children: React.ReactNode }> = ({ chil
       companyId: compId,
       company_id: compId,
       locationId,
-      locationName: location?.name || 'Area',
+      locationName,
       category,
       date,
       hourlySlots: generate24HourSlots(category, checklistTemplates, 'empty').map((slot) => ({

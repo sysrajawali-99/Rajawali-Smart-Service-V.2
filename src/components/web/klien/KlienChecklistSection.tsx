@@ -4,16 +4,14 @@ import {
   Calendar,
   Clock,
   CheckCircle2,
-  Building2,
   ChevronDown,
   FileDown,
   ShieldCheck,
   MapPin,
-  Smartphone,
   Table,
-  Eye,
 } from 'lucide-react';
 import { useCleaning } from '../../../context/CleaningContext';
+import { Area, ChecklistLocation, ChecklistLocationCategory } from '../../../types';
 import { renderParameterIcon } from '../../common/ChecklistParameterIcons';
 import {
   exportChecklistToPDF,
@@ -33,7 +31,11 @@ import {
 } from '../../../utils/shiftUtils';
 import {
   findSavedResultForItem,
+  getMcpDropdownOptions,
   getTodayScheduledMcpItems,
+  isMcpOnlyOptionId,
+  normalizeMcpAreaKey,
+  resolveSelectedAreaKey,
 } from '../../../utils/mcpChecklist';
 
 interface ShiftSlotDefinition {
@@ -43,9 +45,64 @@ interface ShiftSlotDefinition {
   timeLabel: string;
 }
 
+function mapAreaTypeToChecklistCategory(
+  type: Area['type'] | undefined,
+  name: string
+): ChecklistLocationCategory {
+  const combined = `${name} ${type || ''}`.toLowerCase();
+  if (
+    type === 'toilet' ||
+    combined.includes('toilet') ||
+    combined.includes('wc') ||
+    combined.includes('urinoir') ||
+    combined.includes('kamar mandi') ||
+    combined.includes('kloset')
+  ) {
+    return 'toilet';
+  }
+  if (
+    type === 'corridor' ||
+    combined.includes('koridor') ||
+    combined.includes('hallway') ||
+    combined.includes('selasar') ||
+    combined.includes('tangga')
+  ) {
+    return 'koridor';
+  }
+  if (
+    type === 'pantry' ||
+    combined.includes('pantry') ||
+    combined.includes('dapur') ||
+    combined.includes('food court') ||
+    combined.includes('pujasera') ||
+    combined.includes('kantin')
+  ) {
+    return 'pantry';
+  }
+  if (
+    type === 'lift' ||
+    type === 'escalator' ||
+    combined.includes('lift') ||
+    combined.includes('eskalator') ||
+    combined.includes('elevator')
+  ) {
+    return 'lift';
+  }
+  if (
+    combined.includes('musholla') ||
+    combined.includes('masjid') ||
+    combined.includes('mushola') ||
+    combined.includes('tempat wudhu')
+  ) {
+    return 'musholla';
+  }
+  return 'public_area';
+}
+
 export const KlienChecklistSection: React.FC = () => {
   const {
     activeProject,
+    areas,
     checklistLocations,
     checklistTemplates,
     getOrCreateDailyChecklist,
@@ -57,80 +114,67 @@ export const KlienChecklistSection: React.FC = () => {
     companyProfile,
   } = useCleaning();
 
+  // Strictly scope shifts to the logged-in user's active project location
   const shifts = useMemo(() => {
-    const scoped = getProjectShifts(activeProject?.id);
-    return scoped.length > 0 ? scoped : allShifts;
+    if (!activeProject?.id) return [];
+    return getProjectShifts(activeProject.id);
   }, [getProjectShifts, activeProject?.id, activeProject?.shiftIds, allShifts]);
 
   const [selectedDate, setSelectedDate] = useState<string>(() => getTodayDateString());
-  const [selectedLocationId, setSelectedLocationId] = useState<string>(
-    checklistLocations[0]?.id || ''
-  );
+  const [selectedLocationId, setSelectedLocationId] = useState<string>('');
   const [selectedShiftId, setSelectedShiftId] = useState<string>(() =>
-    shifts.length > 0 ? findShiftForCurrentTime(shifts) : ''
+    shifts.length > 0 ? findShiftForCurrentTime(shifts) : 'all_24'
   );
   const hasUserSelectedShiftRef = useRef(false);
   const lastProjectIdRef = useRef<string | undefined>(activeProject?.id);
   const [isDownloadingPdf, setIsDownloadingPdf] = useState(false);
   const [currentTime, setCurrentTime] = useState<Date>(new Date());
 
-  // Real-time minute interval to keep the rentang jam slot indicator active & up to date
+  // Real-time interval to keep Rentang Jam Sekarang & date rollover up to date
   useEffect(() => {
     const timer = setInterval(() => {
-      setCurrentTime(new Date());
+      setCurrentTime((prev) => {
+        const next = new Date();
+        const prevDate = getTodayDateString(prev);
+        const nextDate = getTodayDateString(next);
+        if (prevDate !== nextDate) {
+          setSelectedDate((curSel) => (curSel === prevDate ? nextDate : curSel));
+        }
+        return next;
+      });
     }, 15000);
     return () => clearInterval(timer);
   }, []);
 
-  // Automatically select the shift matching current opening time on mount, project switch, or async shifts load
+  // Automatically select matching shift for active project (or 24 Jam when no project shift configured)
   useEffect(() => {
     if (lastProjectIdRef.current !== activeProject?.id) {
       lastProjectIdRef.current = activeProject?.id;
       hasUserSelectedShiftRef.current = false;
+      setSelectedLocationId('');
+    }
+
+    if (!activeProject?.id) {
+      if (selectedShiftId !== 'all_24') setSelectedShiftId('all_24');
+      return;
     }
 
     if (!shifts || shifts.length === 0) {
-      if (selectedShiftId !== '') setSelectedShiftId('');
+      if (selectedShiftId !== 'all_24') setSelectedShiftId('all_24');
       return;
     }
 
-    const exists = shifts.some((s) => s.id === selectedShiftId);
+    const exists =
+      selectedShiftId === 'all_24' || shifts.some((s) => s.id === selectedShiftId);
     if (!hasUserSelectedShiftRef.current || !exists) {
       const matchedShiftId = findShiftForCurrentTime(shifts, new Date());
-      if (matchedShiftId && matchedShiftId !== 'all_24' && matchedShiftId !== selectedShiftId) {
+      if (matchedShiftId && matchedShiftId !== selectedShiftId) {
         setSelectedShiftId(matchedShiftId);
-      } else if (!exists && shifts[0]?.id) {
-        setSelectedShiftId(shifts[0].id);
+      } else if (!exists) {
+        setSelectedShiftId(shifts[0]?.id || 'all_24');
       }
     }
   }, [shifts, activeProject?.id, selectedShiftId]);
-
-  // Synchronize selectedLocationId when active project changes or checklist locations update
-  useEffect(() => {
-    if (checklistLocations.length === 0) {
-      if (selectedLocationId !== '') setSelectedLocationId('');
-      return;
-    }
-    const exists = checklistLocations.some((loc) => loc.id === selectedLocationId);
-    if (!exists) {
-      setSelectedLocationId(checklistLocations[0].id);
-    }
-  }, [activeProject?.id, checklistLocations, selectedLocationId]);
-
-  const currentLocation =
-    checklistLocations.find((l) => l.id === selectedLocationId) ||
-    checklistLocations[0];
-
-  useEffect(() => {
-    if (activeProject?.id && currentLocation?.id && selectedDate) {
-      ensureDailyChecklist(activeProject.id, currentLocation.id, selectedDate);
-    }
-  }, [activeProject?.id, currentLocation?.id, selectedDate, ensureDailyChecklist]);
-
-  const currentDailyChecklist =
-    activeProject?.id && currentLocation?.id
-      ? getOrCreateDailyChecklist(activeProject.id, currentLocation.id, selectedDate)
-      : null;
 
   // Scheduled MCP checklist items for selectedDate & activeProject
   const selectedDateObj = useMemo(() => {
@@ -141,10 +185,96 @@ export const KlienChecklistSection: React.FC = () => {
     return new Date();
   }, [selectedDate]);
 
+  // Unify Area Proyek options strictly for the activeProject (ChecklistLocations + Areas + MCP)
+  const projectLocations = useMemo<ChecklistLocation[]>(() => {
+    if (!activeProject?.id) return [];
+    const list: ChecklistLocation[] = [...checklistLocations];
+    const coveredAreaIds = new Set(
+      list.map((l) => l.areaId).filter((id): id is string => Boolean(id))
+    );
+    const coveredNames = new Set(list.map((l) => normalizeMcpAreaKey(l.name)));
+
+    for (const area of areas) {
+      const normName = normalizeMcpAreaKey(area.name);
+      if (coveredAreaIds.has(area.id) || (normName && coveredNames.has(normName))) {
+        continue;
+      }
+      coveredAreaIds.add(area.id);
+      if (normName) coveredNames.add(normName);
+      list.push({
+        id: area.id,
+        areaId: area.id,
+        projectId: area.projectId || activeProject.id,
+        companyId: area.companyId || activeProject.companyId,
+        company_id: area.company_id || activeProject.company_id,
+        name: area.name,
+        floor: area.floor || '-',
+        code: area.code || '-',
+        category: mapAreaTypeToChecklistCategory(area.type, area.name),
+      });
+    }
+    return list;
+  }, [activeProject?.id, activeProject?.companyId, activeProject?.company_id, checklistLocations, areas]);
+
   const scheduledMcpItemsForDate = useMemo(() => {
     if (!activeProject?.id) return [];
-    return getTodayScheduledMcpItems(uploadedMcpPrograms, checklistLocations, selectedDateObj);
-  }, [activeProject?.id, uploadedMcpPrograms, checklistLocations, selectedDateObj]);
+    return getTodayScheduledMcpItems(uploadedMcpPrograms, projectLocations, selectedDateObj);
+  }, [activeProject?.id, uploadedMcpPrograms, projectLocations, selectedDateObj]);
+
+  const areaDropdownOptions = useMemo(() => {
+    if (!activeProject?.id) return [];
+    return getMcpDropdownOptions(scheduledMcpItemsForDate, projectLocations);
+  }, [activeProject?.id, scheduledMcpItemsForDate, projectLocations]);
+
+  // Synchronize selectedLocationId when active project or project areas update
+  useEffect(() => {
+    if (areaDropdownOptions.length === 0) {
+      if (selectedLocationId !== '') setSelectedLocationId('');
+      return;
+    }
+    const exists = areaDropdownOptions.some((opt) => opt.value === selectedLocationId);
+    if (!exists) {
+      setSelectedLocationId(areaDropdownOptions[0].value);
+    }
+  }, [activeProject?.id, areaDropdownOptions, selectedLocationId]);
+
+  const currentLocation = useMemo<ChecklistLocation | undefined>(() => {
+    if (!activeProject?.id) return undefined;
+    const direct = projectLocations.find((l) => l.id === selectedLocationId);
+    if (direct) return direct;
+    if (isMcpOnlyOptionId(selectedLocationId)) {
+      const opt = areaDropdownOptions.find((o) => o.value === selectedLocationId);
+      if (opt) {
+        return {
+          id: opt.value,
+          projectId: activeProject.id,
+          companyId: activeProject.companyId,
+          company_id: activeProject.company_id,
+          name: opt.label,
+          floor: '-',
+          code: 'MCP',
+          category: 'public_area',
+        };
+      }
+    }
+    return projectLocations[0];
+  }, [activeProject?.id, activeProject?.companyId, activeProject?.company_id, projectLocations, areaDropdownOptions, selectedLocationId]);
+
+  const selectedAreaKey = useMemo(
+    () => resolveSelectedAreaKey(selectedLocationId, projectLocations),
+    [selectedLocationId, projectLocations]
+  );
+
+  useEffect(() => {
+    if (activeProject?.id && currentLocation?.id && selectedDate && !isMcpOnlyOptionId(currentLocation.id)) {
+      ensureDailyChecklist(activeProject.id, currentLocation.id, selectedDate);
+    }
+  }, [activeProject?.id, currentLocation?.id, selectedDate, ensureDailyChecklist]);
+
+  const currentDailyChecklist =
+    activeProject?.id && currentLocation?.id
+      ? getOrCreateDailyChecklist(activeProject.id, currentLocation.id, selectedDate)
+      : null;
 
   // Helper date formatter (DD/MM/YYYY) with optional day offset
   const computeDateFormatted = (dateInput: string, offsetDays = 0): string => {
@@ -179,19 +309,27 @@ export const KlienChecklistSection: React.FC = () => {
   }, [selectedDate]);
 
   const activeShift = useMemo(() => {
-    if (!shifts || shifts.length === 0) return undefined;
-    const matched = shifts.find((s) => s.id === selectedShiftId);
-    if (matched) return matched;
-    const autoId = findShiftForCurrentTime(shifts, currentTime);
-    return shifts.find((s) => s.id === autoId) || shifts[0];
-  }, [shifts, selectedShiftId, currentTime]);
+    if (selectedShiftId === 'all_24' || !shifts || shifts.length === 0) return undefined;
+    return shifts.find((s) => s.id === selectedShiftId);
+  }, [shifts, selectedShiftId]);
 
-  // Dynamically compute the time slots and corresponding dates strictly from the selected shift
+  // Dynamically compute the time slots and corresponding dates strictly from the selected shift or 24-hour full mode
   const shiftSlotDefs = useMemo<ShiftSlotDefinition[]>(() => {
-    if (!activeShift) return [];
-
     const curDateStr = computeDateFormatted(selectedDate, 0);
     const nextDateStr = computeDateFormatted(selectedDate, 1);
+
+    if (selectedShiftId === 'all_24' || !activeShift) {
+      return Array.from({ length: 24 }, (_, h) => {
+        const hStr = h.toString().padStart(2, '0');
+        const nextHStr = ((h + 1) === 24 ? 24 : (h + 1) % 24).toString().padStart(2, '0');
+        return {
+          hour: h,
+          dateStr: curDateStr,
+          isNextDay: false,
+          timeLabel: `${hStr}.00 - ${nextHStr}.00`,
+        };
+      });
+    }
 
     const parseHour = (raw: string | undefined, fallbackH: number) => {
       if (!raw) return fallbackH;
@@ -252,7 +390,7 @@ export const KlienChecklistSection: React.FC = () => {
     }
 
     return defs;
-  }, [activeShift, selectedDate]);
+  }, [selectedShiftId, activeShift, selectedDate]);
 
   const shiftSlotHours = useMemo(() => shiftSlotDefs.map((d) => d.hour), [shiftSlotDefs]);
 
@@ -275,7 +413,7 @@ export const KlienChecklistSection: React.FC = () => {
         icon: renderParameterIcon(it.itemName, 18, 'text-sky-700'),
       }));
 
-  // Hourly slots matching active shift with date and time metadata
+  // Hourly slots matching active shift (or 24 hours) with date and time metadata
   const displayedSlotsWithMeta = useMemo(() => {
     const category = currentLocation?.category || 'toilet';
     return shiftSlotDefs.map((def) => {
@@ -316,7 +454,7 @@ export const KlienChecklistSection: React.FC = () => {
   );
 
   const handleDownloadPDF = () => {
-    if (!currentDailyChecklist || !currentLocation || !activeShift) return;
+    if (!currentDailyChecklist || !currentLocation) return;
     setIsDownloadingPdf(true);
 
     const slotDateMap: Record<number, string> = {};
@@ -331,8 +469,10 @@ export const KlienChecklistSection: React.FC = () => {
         project: activeProject,
         kopSurat: getProjectKop(activeProject, companyProfile),
         allowedHours: shiftSlotHours,
-        shiftName: activeShift.name,
-        shiftHoursText: `${activeShift.startTime} - ${activeShift.endTime} WIB (${activeShift.durationText || `${activeShift.workHoursDuration || 8} Jam`})`,
+        shiftName: activeShift ? activeShift.name : '24 Jam Penuh',
+        shiftHoursText: activeShift
+          ? `${activeShift.startTime} - ${activeShift.endTime} WIB (${activeShift.durationText || `${activeShift.workHoursDuration || 8} Jam`})`
+          : '00:00 - 24:00 WIB (24 Jam Penuh)',
         slotDateMap,
       });
     } catch (err) {
@@ -341,6 +481,11 @@ export const KlienChecklistSection: React.FC = () => {
       setTimeout(() => setIsDownloadingPdf(false), 800);
     }
   };
+
+  const todayFormatted = useMemo(
+    () => computeDateFormatted(getTodayDateString(currentTime), 0),
+    [currentTime]
+  );
 
   return (
     <div className="space-y-5">
@@ -351,17 +496,17 @@ export const KlienChecklistSection: React.FC = () => {
           <div>
             <h3 className="text-base font-bold text-slate-900 flex items-center gap-2">
               <ClipboardList className="w-5 h-5 text-sky-600" />
-              <span>Informasi Ceklist Kebersihan Area Proyek</span>
+              <span>Informasi Ceklist Kebersihan Area Proyek — {activeProject?.name}</span>
             </h3>
             <p className="text-xs text-slate-500 mt-0.5">
-              Data terintegrasi langsung dari menu Inspeksi Report / Ceklist Kebersihan Area
+              Data area dan jadwal shift terintegrasi sesuai lokasi proyek akun yang sedang aktif
             </p>
           </div>
 
           <button
             type="button"
             onClick={handleDownloadPDF}
-            disabled={isDownloadingPdf || !activeShift || !currentLocation}
+            disabled={isDownloadingPdf || !currentLocation}
             className="flex items-center justify-center gap-1.5 px-4 py-2 bg-sky-700 hover:bg-sky-800 text-white rounded-xl text-xs font-bold transition-all shadow-xs disabled:opacity-60 cursor-pointer shrink-0"
           >
             <FileDown className="w-4 h-4" />
@@ -370,80 +515,94 @@ export const KlienChecklistSection: React.FC = () => {
         </div>
 
         <div className="grid grid-cols-1 md:grid-cols-3 gap-3 sm:gap-4">
-          {/* 1. DROPDOWN AREA PROYEK (DARI CEKLIST KEBERSIHAN AREA) */}
+          {/* 1. DROPDOWN AREA PROYEK (SESUAI LOKASI PROYEK USER LOGIN) */}
           <div className="space-y-1.5">
             <div className="flex items-center justify-between">
               <label className="text-[11px] font-bold text-slate-500 uppercase tracking-wider flex items-center gap-1">
                 <MapPin className="w-3.5 h-3.5 text-emerald-700" />
                 <span>Area Proyek:</span>
               </label>
-              <span className="hidden md:inline-block text-[10px] font-bold text-emerald-700 bg-emerald-50 px-1.5 py-0.2 rounded border border-emerald-200">
-                {checklistLocations.length} Area Terdaftar
+              <span className="inline-block text-[10px] font-bold text-emerald-700 bg-emerald-50 px-1.5 py-0.2 rounded border border-emerald-200">
+                {areaDropdownOptions.length} Area Terdaftar
               </span>
             </div>
             <div className="relative">
               <select
                 value={selectedLocationId}
                 onChange={(e) => setSelectedLocationId(e.target.value)}
+                disabled={areaDropdownOptions.length === 0}
                 aria-label="Pilih Area Proyek"
-                className="w-full pl-3 pr-8 py-2 bg-emerald-50/50 border border-emerald-200 rounded-xl text-xs font-bold text-slate-900 focus:ring-2 focus:ring-sky-500 appearance-none cursor-pointer"
+                className="w-full pl-3 pr-8 py-2 bg-emerald-50/50 border border-emerald-200 rounded-xl text-xs font-bold text-slate-900 focus:ring-2 focus:ring-sky-500 appearance-none cursor-pointer disabled:opacity-60 disabled:cursor-not-allowed"
               >
-                {checklistLocations.map((loc) => (
-                  <option key={loc.id} value={loc.id}>
-                    {loc.name} ({loc.floor})
+                {areaDropdownOptions.length === 0 ? (
+                  <option value="">
+                    Belum ada area di lokasi {activeProject?.name || 'proyek ini'}
                   </option>
-                ))}
+                ) : (
+                  areaDropdownOptions.map((opt) => (
+                    <option key={opt.value} value={opt.value}>
+                      {opt.label}{opt.todayCount > 0 ? ` — ${opt.todayCount} Pekerjaan MCP` : ''}
+                    </option>
+                  ))
+                )}
               </select>
               <ChevronDown className="w-3.5 h-3.5 text-emerald-700 absolute right-2.5 top-1/2 -translate-y-1/2 pointer-events-none" />
             </div>
-            <p className="hidden md:block text-[10.5px] text-slate-500 truncate">
-              Kategori: <strong className="capitalize">{currentLocation?.category || 'Toilet'}</strong> • Kode: {currentLocation?.code || '-'}
+            <p className="text-[10.5px] text-slate-500 truncate">
+              Lokasi: <strong className="text-slate-700">{activeProject?.name || '-'}</strong> • Kategori:{' '}
+              <strong className="capitalize">{currentLocation?.category || '-'}</strong> • Kode: {currentLocation?.code || '-'}
             </p>
           </div>
 
-          {/* 2. PILIHAN JAM KERJA / SHIFT */}
+          {/* 2. PILIHAN JAM KERJA / SHIFT (24 JAM ATAU SESUAI SHIFT LOKASI PROYEK) */}
           <div className="space-y-1.5">
             <div className="flex items-center justify-between">
               <label className="text-[11px] font-bold text-slate-500 uppercase tracking-wider flex items-center gap-1">
                 <Clock className="w-3.5 h-3.5 text-amber-600" />
-                <span>Shift & Waktu:</span>
+                <span>Shift &amp; Waktu:</span>
               </label>
-              <span className="hidden md:inline-block text-[10px] font-bold text-amber-800 bg-amber-50 px-1.5 py-0.2 rounded border border-amber-200">
+              <span className="inline-block text-[10px] font-bold text-amber-800 bg-amber-50 px-1.5 py-0.2 rounded border border-amber-200">
                 {shiftSlotHours.length} Jam Aktif
               </span>
             </div>
             <div className="relative">
               <select
-                value={activeShift?.id || ''}
+                value={activeShift ? activeShift.id : 'all_24'}
                 onChange={(e) => {
                   hasUserSelectedShiftRef.current = true;
                   setSelectedShiftId(e.target.value);
                 }}
-                disabled={shifts.length === 0}
                 aria-label="Pilih Shift dan Waktu"
-                className="w-full pl-3 pr-8 py-2 bg-slate-50 border border-slate-200 rounded-xl text-xs font-bold text-slate-800 focus:ring-2 focus:ring-sky-500 appearance-none cursor-pointer disabled:opacity-60 disabled:cursor-not-allowed"
+                className="w-full pl-3 pr-8 py-2 bg-slate-50 border border-slate-200 rounded-xl text-xs font-bold text-slate-800 focus:ring-2 focus:ring-sky-500 appearance-none cursor-pointer"
               >
-                {shifts.length === 0 ? (
-                  <option value="">Belum ada shift ditetapkan</option>
-                ) : (
-                  shifts.map((s) => (
-                    <option key={s.id} value={s.id}>
-                      {s.name} ({s.startTime} - {s.endTime} WIB • {s.durationText || `${s.workHoursDuration || 8} Jam`})
-                    </option>
-                  ))
-                )}
+                {shifts.map((s) => (
+                  <option key={s.id} value={s.id}>
+                    {s.name} ({s.startTime} - {s.endTime} WIB • {s.durationText || `${s.workHoursDuration || 8} Jam`})
+                  </option>
+                ))}
+                <option value="all_24">
+                  Semua Shift / 24 Jam Penuh (00:00 - 24:00 WIB)
+                </option>
               </select>
               <ChevronDown className="w-3.5 h-3.5 text-slate-400 absolute right-2.5 top-1/2 -translate-y-1/2 pointer-events-none" />
             </div>
-            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-1 text-[10.5px]">
+            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-1.5 text-[10.5px]">
               <p className="text-slate-500 truncate">
                 {activeShift
                   ? `${activeShift.description || 'Pembersihan operasional'}`
-                  : 'Belum ada jadwal shift yang ditetapkan untuk lokasi ini'}
+                  : shifts.length > 0
+                  ? 'Pemantauan ceklist kebersihan 24 jam penuh'
+                  : 'Mode 24 jam aktif (belum ada shift khusus di lokasi ini)'}
               </p>
               <span className="inline-flex items-center gap-1.5 px-2 py-0.5 rounded-lg bg-amber-50 text-amber-900 border border-amber-200 font-bold shrink-0 text-[10.5px]">
-                <Clock className="w-3.5 h-3.5 text-amber-600" />
-                <span>Rentang Jam Sekarang: <strong className="text-amber-950 font-extrabold">{getCurrentHourRangeLabel(currentTime, true)}</strong></span>
+                <Clock className="w-3.5 h-3.5 text-amber-600 shrink-0" />
+                <span>
+                  Rentang Jam Sekarang:{' '}
+                  <strong className="text-amber-950 font-extrabold">
+                    {getCurrentHourRangeLabel(currentTime, true)}
+                  </strong>
+                </span>
+                <span className="w-1.5 h-1.5 rounded-full bg-emerald-500 animate-ping" />
               </span>
             </div>
           </div>
@@ -478,6 +637,53 @@ export const KlienChecklistSection: React.FC = () => {
             </p>
           </div>
         </div>
+
+        {/* Quick Shift Pills (Sesuai Shift Lokasi Proyek & 24 Jam Penuh) */}
+        <div className="pt-3 border-t border-slate-100 flex flex-wrap items-center gap-1.5 text-xs">
+          <span className="text-[11px] font-bold text-slate-400 mr-1">Shift Lokasi:</span>
+          {shifts.map((s) => {
+            const isSelected = activeShift?.id === s.id;
+            return (
+              <button
+                key={s.id}
+                type="button"
+                onClick={() => {
+                  hasUserSelectedShiftRef.current = true;
+                  setSelectedShiftId(s.id);
+                }}
+                className={`px-2.5 py-1 rounded-lg text-xs font-semibold transition-all flex items-center gap-1.5 cursor-pointer ${
+                  isSelected
+                    ? 'bg-sky-700 text-white font-bold shadow-xs'
+                    : 'bg-slate-100 hover:bg-slate-200 text-slate-700'
+                }`}
+              >
+                <span
+                  className="w-2 h-2 rounded-full"
+                  style={{ backgroundColor: s.color || '#0284c7' }}
+                />
+                <span>{s.name.split('(')[0].trim()}</span>
+                <span className={`text-[10px] ${isSelected ? 'text-sky-100' : 'text-slate-500'}`}>
+                  ({s.startTime}-{s.endTime})
+                </span>
+              </button>
+            );
+          })}
+          <button
+            type="button"
+            onClick={() => {
+              hasUserSelectedShiftRef.current = true;
+              setSelectedShiftId('all_24');
+            }}
+            className={`px-2.5 py-1 rounded-lg text-xs font-semibold transition-all flex items-center gap-1.5 cursor-pointer ${
+              !activeShift || selectedShiftId === 'all_24'
+                ? 'bg-slate-800 text-white font-bold shadow-xs'
+                : 'bg-slate-100 hover:bg-slate-200 text-slate-700'
+            }`}
+          >
+            <Clock className="w-3 h-3" />
+            <span>24 Jam Penuh</span>
+          </button>
+        </div>
       </div>
 
       {/* 5 KPI STAT CARDS DARI MENU CEKLIST KEBERSIHAN AREA */}
@@ -488,7 +694,7 @@ export const KlienChecklistSection: React.FC = () => {
               Total Slot Ditampilkan
             </span>
             <span className="text-[15px] font-bold text-slate-800">
-              {totalSlots} Jam ({activeShift ? activeShift.name.split('(')[0].trim() : 'Belum ada shift'})
+              {totalSlots} Jam ({activeShift ? activeShift.name.split('(')[0].trim() : '24 Jam Penuh'})
             </span>
           </div>
           <Clock className="w-6 h-6 text-slate-300 shrink-0" />
@@ -541,24 +747,25 @@ export const KlienChecklistSection: React.FC = () => {
         </div>
       </div>
 
-      {/* TABEL CEKLIST RESMI (Selalu tampil di semua perangkat dengan mode tabel resmi; keterangan di atas tabel disembunyikan pada ponsel) */}
+      {/* TABEL CEKLIST RESMI (Selalu tampil di semua perangkat dengan mode tabel resmi) */}
       <div className="bg-white rounded-2xl border border-slate-200 shadow-xs overflow-hidden">
-        {/* Keterangan di atas ceklist (Disembunyikan saat diakses menggunakan ponsel) */}
-        <div className="hidden md:flex p-4 border-b border-slate-200 bg-slate-50/60 flex-col sm:flex-row sm:items-center justify-between gap-3">
+        {/* Ringkasan Area, Shift, dan Rentang Jam Sekarang */}
+        <div className="p-3 sm:p-4 border-b border-slate-200 bg-slate-50/60 flex flex-col sm:flex-row sm:items-center justify-between gap-2.5">
           <div className="flex flex-wrap items-center gap-2">
             <span className="px-2.5 py-1 bg-emerald-50 text-emerald-800 border border-emerald-200 rounded-lg text-xs font-bold">
-              📍 {currentLocation?.name} ({currentLocation?.floor})
+              📍 {currentLocation ? `${currentLocation.name} (${currentLocation.floor})` : activeProject?.name || 'Area Proyek'}
             </span>
             <span className="px-2.5 py-1 bg-sky-50 text-sky-800 border border-sky-200 rounded-lg text-xs font-bold">
-              🕒 {activeShift ? `${activeShift.name} (${activeShift.startTime} - ${activeShift.endTime} WIB)` : 'Shift belum ditetapkan'}
+              🕒 {activeShift ? `${activeShift.name} (${activeShift.startTime} - ${activeShift.endTime} WIB)` : 'Semua Shift • 24 Jam Penuh (00:00 - 24:00 WIB)'}
             </span>
             <span className="px-2.5 py-1 bg-amber-50 text-amber-900 border border-amber-200 rounded-lg text-xs font-bold flex items-center gap-1.5 shadow-2xs">
               <Clock className="w-3.5 h-3.5 text-amber-600" />
-              <span>Jam Buka Sekarang: {getCurrentHourRangeLabel(currentTime, true)}</span>
+              <span>Rentang Jam Sekarang: {getCurrentHourRangeLabel(currentTime, true)}</span>
+              <span className="w-1.5 h-1.5 rounded-full bg-emerald-500 animate-ping" />
             </span>
           </div>
 
-          <div className="flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-sky-600 text-white text-xs font-bold shadow-xs">
+          <div className="hidden md:flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-sky-600 text-white text-xs font-bold shadow-xs shrink-0">
             <Table className="w-3.5 h-3.5" />
             <span>Mode Tabel Resmi</span>
           </div>
@@ -597,16 +804,15 @@ export const KlienChecklistSection: React.FC = () => {
                   <th className="px-2.5 py-2.5 w-28 text-center font-bold text-[11px] align-middle bg-slate-200/60 whitespace-nowrap">
                     Pengawas
                   </th>
-                  <th className="px-2 py-2.5 w-14 text-center font-bold text-[11px] align-middle bg-slate-200/60 whitespace-nowrap">
+                  <th className="px-2.5 py-2.5 w-14 text-center font-bold text-[11px] align-middle bg-slate-200/60 whitespace-nowrap">
                     Paraf
                   </th>
                 </tr>
               </thead>
               <tbody className="divide-y divide-slate-200">
                 {displayedSlotsWithMeta.map((slot) => {
-                  const todayStr = getTodayDateString(currentTime);
-                  const isTodaySelected = selectedDate === todayStr;
-                  const isCurrentHourSlot = isTodaySelected && currentTime.getHours() === slot.hour;
+                  const isCurrentHourSlot =
+                    slot.dateStr === todayFormatted && currentTime.getHours() === slot.hour;
 
                   return (
                   <tr
@@ -690,15 +896,11 @@ export const KlienChecklistSection: React.FC = () => {
             </table>
           </div>
 
-          {!currentLocation ? (
+          {!currentLocation && (
             <div className="p-6 text-center rounded-xl bg-slate-50 border border-dashed border-slate-200 text-xs text-slate-500">
               Belum ada titik area ceklist yang terdaftar pada lokasi proyek <strong>{activeProject.name}</strong>.
             </div>
-          ) : !activeShift ? (
-            <div className="p-6 text-center rounded-xl bg-slate-50 border border-dashed border-slate-200 text-xs text-slate-500">
-              Belum ada jadwal shift yang ditetapkan pada lokasi proyek <strong>{activeProject.name}</strong>.
-            </div>
-          ) : null}
+          )}
 
           {/* Keterangan Kode B / K / R / T */}
           <div className="flex items-center flex-wrap gap-2 sm:gap-4 text-[11px] sm:text-xs text-slate-600 pt-1">
@@ -742,6 +944,7 @@ export const KlienChecklistSection: React.FC = () => {
               </h4>
               <p className="text-xs text-slate-500 mt-0.5">
                 Progres pekerjaan terjadwal MCP pada tanggal {formattedSelectedDate}
+                {selectedAreaKey ? ` • Area dipilih: ${currentLocation?.name || selectedAreaKey}` : ''}
               </p>
             </div>
             <span className="px-2.5 py-1 rounded-lg text-xs font-bold bg-emerald-50 text-emerald-700 border border-emerald-200">

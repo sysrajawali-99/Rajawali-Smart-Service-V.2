@@ -65,6 +65,7 @@ export const KlienModeView: React.FC<KlienModeViewProps> = ({ initialSubTab }) =
     companies,
     projectAssignedUsers,
     cleaners,
+    areas,
     checklistLocations,
     uploadedMcpPrograms,
     complaints,
@@ -113,7 +114,14 @@ export const KlienModeView: React.FC<KlienModeViewProps> = ({ initialSubTab }) =
     return getTodayScheduledMcpItems(uploadedMcpPrograms, checklistLocations, new Date()).length;
   }, [activeProject?.id, uploadedMcpPrograms, checklistLocations]);
 
-  const checklistBadgeCount = checklistLocations.length > 0 ? checklistLocations.length : todayMcpItemsCount;
+  const totalProjectAreasCount = useMemo(() => {
+    if (!activeProject?.id) return 0;
+    const names = new Set(checklistLocations.map((l) => l.name.trim().toUpperCase()));
+    areas.forEach((a) => names.add(a.name.trim().toUpperCase()));
+    return names.size;
+  }, [activeProject?.id, checklistLocations, areas]);
+
+  const checklistBadgeCount = totalProjectAreasCount > 0 ? totalProjectAreasCount : todayMcpItemsCount;
 
   // Badge calculations
   const pendingDamageCount = damageReports.filter(
