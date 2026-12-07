@@ -1438,6 +1438,9 @@ app.post('/api/records/:collection', async (req: Request, res: Response) => {
     emitTenantRecordChange('record:change', payload);
     emitTenantRecordChange('record:upsert', payload);
 
+    // Trigger High-Urgency Web Push for smartwatch/mobile wake-up on critical records
+    triggerOperationalPushForRecord(collection, data, null, (req as any).user?.userId).catch(() => {});
+
     return res.status(201).json({ success: true, collection, id, data: { ...data, _rev: savedRev } });
   } catch (err: any) {
     console.error(`[POST /api/records/${collection}] Error:`, err);
@@ -1610,6 +1613,11 @@ app.put('/api/records/:collection/:id', async (req: Request, res: Response) => {
           timestamp: new Date().toISOString(),
           originSocketId,
         });
+    }
+
+    // Trigger High-Urgency Web Push when a new critical record is inserted via PUT
+    if (!existing) {
+      triggerOperationalPushForRecord(collection, data, existing, (req as any).user?.userId).catch(() => {});
     }
 
     return res.json({ success: true, collection, id, data: { ...data, _rev: savedRev } });
@@ -2369,8 +2377,147 @@ async function addAuditLog(entry: {
 }
 
 // ==========================================
-// BAGIAN D - WEB PUSH ENDPOINTS
+// BAGIAN D - WEB PUSH ENDPOINTS (CROSS-OS SMARTWATCH READY)
 // ==========================================
+
+function formatWatchText(text: string, maxLen: number): string {
+  const clean = String(text || '').replace(/\s+/g, ' ').trim();
+  if (clean.length <= maxLen) return clean;
+  return clean.slice(0, Math.max(0, maxLen - 1)).trimEnd() + '…';
+}
+
+function getServerVibrationPattern(profile?: string, isUrgent = false): number[] {
+  if (profile === 'urgent' || isUrgent) {
+    return [260, 90, 260, 90, 320];
+  }
+  if (profile === 'gentle') {
+    return [120, 60, 120];
+  }
+  return [220, 100, 220];
+}
+
+async function sendPushNotificationsSafe(
+  subs: any[],
+  payloadObj: Record<string, any>,
+  options?: { urgency?: 'very-low' | 'low' | 'normal' | 'high'; ttl?: number; topic?: string }
+): Promise<number> {
+  if (!Array.isArray(subs) || subs.length === 0) return 0;
+
+  const finalPayload = JSON.stringify({
+    icon: '/icons/icon-192.png',
+    badge: '/icons/badge-72.png',
+    requireInteraction: true,
+    renotify: true,
+    silent: false,
+    timestamp: Date.now(),
+    actions: [
+      { action: 'open', title: 'Buka' },
+      { action: 'close', title: 'Tutup' },
+    ],
+    ...payloadObj,
+  });
+
+  const pushOptions: any = {
+    TTL: options?.ttl ?? 3600,
+    headers: {
+      Urgency: options?.urgency || 'high',
+    },
+  };
+  if (options?.topic) {
+    pushOptions.topic = options.topic.slice(0, 32).replace(/[^a-zA-Z0-9_-]/g, '-');
+  }
+
+  let sentCount = 0;
+  for (const sub of subs) {
+    if (!sub?.endpoint || !sub?.keys) continue;
+    try {
+      await webpush.sendNotification(
+        {
+          endpoint: sub.endpoint,
+          keys: sub.keys,
+        },
+        finalPayload,
+        pushOptions
+      );
+      sentCount++;
+    } catch (err: any) {
+      if (err?.statusCode === 404 || err?.statusCode === 410) {
+        await deleteDbRecord('push_subscriptions', sub.id);
+      }
+    }
+  }
+  return sentCount;
+}
+
+async function triggerOperationalPushForRecord(
+  collection: string,
+  data: any,
+  existing: any,
+  senderUserId?: string
+): Promise<void> {
+  try {
+    if (!data) return;
+    if (collection !== 'complaints' && collection !== 'damage_reports') return;
+
+    const companyId = data.company_id || data.companyId || 'comp-main';
+    const projectId = data.projectId || '';
+    const allSubs = await getAllDbRecords('push_subscriptions');
+    if (!allSubs || allSubs.length === 0) return;
+
+    const targetSubs = allSubs.filter((s: any) => {
+      const subComp = s.company_id || s.companyId || 'comp-main';
+      if (subComp !== companyId) return false;
+      if (senderUserId && s.userId && s.userId === senderUserId) return false;
+      if (projectId && s.projectId && s.projectId !== projectId) return false;
+      return true;
+    });
+
+    if (targetSubs.length === 0) return;
+
+    if (collection === 'complaints' && data.status === 'open' && !existing) {
+      const areaLabel = formatWatchText(data.areaName || 'Area', 24);
+      const reporter = formatWatchText(data.reporterName || 'Klien', 18);
+      const desc = formatWatchText(data.description || 'Keluhan baru diterima', 90);
+      await sendPushNotificationsSafe(
+        targetSubs,
+        {
+          title: formatWatchText(`Komplain: ${areaLabel}`, 44),
+          body: formatWatchText(`${reporter}: "${desc}"`, 136),
+          tag: `complaint-${data.id}`,
+          badgeCount: 1,
+          vibrate: getServerVibrationPattern('urgent', true),
+          data: { url: '/?tab=complaint', category: 'new_complaint', metaId: data.id },
+        },
+        { urgency: 'high', ttl: 3600, topic: `cmp-${data.id}` }
+      );
+    } else if (
+      collection === 'damage_reports' &&
+      (data.status === 'dilaporkan' || data.status === 'dalam_perbaikan') &&
+      !existing
+    ) {
+      const itemLabel = formatWatchText(data.itemName || 'Fasilitas', 24);
+      const locLabel = formatWatchText(data.locationName || 'Area', 24);
+      const prio = String(data.priority || 'normal').toUpperCase();
+      await sendPushNotificationsSafe(
+        targetSubs,
+        {
+          title: formatWatchText(`Kerusakan: ${itemLabel}`, 44),
+          body: formatWatchText(`${locLabel} • Prioritas ${prio}`, 136),
+          tag: `damage-${data.id}`,
+          badgeCount: 1,
+          vibrate: getServerVibrationPattern(
+            data.priority === 'urgent' || data.damageLevel === 'kritis' ? 'urgent' : 'standard',
+            data.priority === 'urgent'
+          ),
+          data: { url: '/?tab=kerusakan', category: 'damage_report', metaId: data.id },
+        },
+        { urgency: 'high', ttl: 3600, topic: `dmg-${data.id}` }
+      );
+    }
+  } catch (err: any) {
+    console.warn('[WebPush] Operational push notice:', err?.message || err);
+  }
+}
 
 // 1. Get VAPID Public Key for client subscription
 app.get('/api/push/vapid-public-key', (_req: Request, res: Response) => {
@@ -2437,10 +2584,12 @@ app.post('/api/push/unsubscribe', async (req: Request, res: Response) => {
   return res.json({ success: true, message: 'Langganan notifikasi berhasil dihapus' });
 });
 
-// 4. Send Test Notification to User's Active Devices
+// 4. Send Test Notification to User's Active Devices (supports standard & smartwatch mode)
 app.post('/api/push/test', async (req: Request, res: Response) => {
   const user = (req as any).user;
   const targetUserId = user?.userId;
+  const { mode, vibrationProfile, projectName } = req.body || {};
+  const isWatchMode = mode === 'smartwatch';
 
   const allSubs = await getAllDbRecords('push_subscriptions');
   const userSubs = targetUserId ? allSubs.filter((s) => s.userId === targetUserId) : allSubs;
@@ -2451,40 +2600,42 @@ app.post('/api/push/test', async (req: Request, res: Response) => {
     });
   }
 
-  const payload = JSON.stringify({
-    title: '🔔 Uji Coba Notifikasi JTI Smart',
-    body: `Koneksi notifikasi push aktif (${new Date().toLocaleTimeString('id-ID')} WIB)! Pop-up dan badge ikon aplikasi tetap aktif saat aplikasi tertutup.`,
-    icon: '/icons/icon-192.png',
-    badge: '/icons/badge-72.png',
-    tag: 'test-notification-' + Date.now(),
-    requireInteraction: true,
-    badgeCount: 1,
-    data: { url: '/?tab=dashboard' },
+  const timeStr = new Date().toLocaleTimeString('id-ID', {
+    hour: '2-digit',
+    minute: '2-digit',
+    timeZone: 'Asia/Jakarta',
   });
 
-  let sentCount = 0;
-  for (const sub of userSubs) {
-    try {
-      await webpush.sendNotification(
-        {
-          endpoint: sub.endpoint,
-          keys: sub.keys,
-        },
-        payload
-      );
-      sentCount++;
-    } catch (err: any) {
-      if (err.statusCode === 404 || err.statusCode === 410) {
-        // Expired subscription -> clean up
-        await deleteDbRecord('push_subscriptions', sub.id);
+  const payloadObj = isWatchMode
+    ? {
+        title: formatWatchText('Uji Smartwatch JTI Smart', 44),
+        body: formatWatchText(
+          `${projectName ? projectName + ' • ' : ''}Koneksi sinkronisasi jam tangan aktif (${timeStr} WIB).`,
+          136
+        ),
+        tag: 'watch-test-' + Date.now(),
+        badgeCount: 1,
+        vibrate: getServerVibrationPattern(vibrationProfile, vibrationProfile === 'urgent'),
+        data: { url: '/?tab=settings' },
       }
-    }
-  }
+    : {
+        title: 'Uji Notifikasi JTI Smart',
+        body: `Koneksi notifikasi push aktif (${timeStr} WIB)! Pop-up, smartwatch, dan badge ikon aplikasi siap menerima peringatan.`,
+        tag: 'test-notification-' + Date.now(),
+        badgeCount: 1,
+        vibrate: getServerVibrationPattern(vibrationProfile, false),
+        data: { url: '/?tab=dashboard' },
+      };
+
+  const sentCount = await sendPushNotificationsSafe(userSubs, payloadObj, {
+    urgency: 'high',
+    ttl: 300,
+  });
 
   await addAuditLog({
     action: 'TEST_NOTIFICATION_SENT',
     module: 'NOTIFIKASI',
-    description: `Notifikasi uji coba dikirim ke ${sentCount} perangkat`,
+    description: `Notifikasi uji coba (${isWatchMode ? 'Smartwatch' : 'Standar'}) dikirim ke ${sentCount} perangkat`,
     userId: user?.userId,
     userName: user?.name,
   });
@@ -2496,7 +2647,7 @@ app.post('/api/push/test', async (req: Request, res: Response) => {
   });
 });
 
-// 5. Get and update notification preferences
+// 5. Get and update notification preferences (including cross-OS smartwatch settings)
 app.get('/api/push/preferences', async (req: Request, res: Response) => {
   const user = (req as any).user;
   const userId = user?.userId || 'default';
@@ -2505,21 +2656,58 @@ app.get('/api/push/preferences', async (req: Request, res: Response) => {
     reminder15Min: true,
     alertLate: true,
     alertMissed: true,
+    smartwatchSyncEnabled: true,
+    compactWatchFormat: true,
+    mirrorWhenAppOpen: true,
+    vibrationProfile: 'standard',
     updatedAt: new Date().toISOString(),
   };
-  return res.json(pref);
+  return res.json({
+    smartwatchSyncEnabled: true,
+    compactWatchFormat: true,
+    mirrorWhenAppOpen: true,
+    vibrationProfile: 'standard',
+    ...pref,
+  });
 });
 
 app.put('/api/push/preferences', async (req: Request, res: Response) => {
   const user = (req as any).user;
   const userId = user?.userId || 'default';
-  const { reminder15Min, alertLate, alertMissed } = req.body || {};
+  const existing = (await getDbRecord('push_preferences', userId)) || {};
+  const {
+    reminder15Min,
+    alertLate,
+    alertMissed,
+    smartwatchSyncEnabled,
+    compactWatchFormat,
+    mirrorWhenAppOpen,
+    vibrationProfile,
+  } = req.body || {};
+
+  const validVib =
+    vibrationProfile === 'urgent' || vibrationProfile === 'gentle' || vibrationProfile === 'standard'
+      ? vibrationProfile
+      : existing.vibrationProfile || 'standard';
 
   const updatedPref = {
     id: userId,
-    reminder15Min: reminder15Min !== false,
-    alertLate: alertLate !== false,
-    alertMissed: alertMissed !== false,
+    reminder15Min: reminder15Min !== undefined ? reminder15Min !== false : existing.reminder15Min !== false,
+    alertLate: alertLate !== undefined ? alertLate !== false : existing.alertLate !== false,
+    alertMissed: alertMissed !== undefined ? alertMissed !== false : existing.alertMissed !== false,
+    smartwatchSyncEnabled:
+      smartwatchSyncEnabled !== undefined
+        ? smartwatchSyncEnabled !== false
+        : existing.smartwatchSyncEnabled !== false,
+    compactWatchFormat:
+      compactWatchFormat !== undefined
+        ? compactWatchFormat !== false
+        : existing.compactWatchFormat !== false,
+    mirrorWhenAppOpen:
+      mirrorWhenAppOpen !== undefined
+        ? mirrorWhenAppOpen !== false
+        : existing.mirrorWhenAppOpen !== false,
+    vibrationProfile: validVib,
     updatedAt: new Date().toISOString(),
   };
 
@@ -2894,28 +3082,18 @@ async function runTaskNotificationScheduler() {
             (s.userId === task.cleanerId || (s.projectId === projectId && s.userName === task.cleanerName))
         );
 
-        const payload = JSON.stringify({
-          title: 'Pengingat Ceklist Kebersihan',
-          body: `Tugas di ${task.areaName || 'area Anda'} dimulai dalam 15 menit (${task.scheduledTime} WIB).`,
-          icon: '/icons/icon-192.png',
-          badge: '/icons/badge-72.png',
-          tag: `task-reminder-${task.id}`,
-          requireInteraction: true,
-          badgeCount: 1,
-          renotify: true,
-          vibrate: [200, 100, 200],
-          data: { url: `/?tab=ceklist&taskId=${task.id}` },
-        });
-
-        for (const sub of cleanerSubs) {
-          try {
-            await webpush.sendNotification({ endpoint: sub.endpoint, keys: sub.keys }, payload);
-          } catch (err: any) {
-            if (err.statusCode === 404 || err.statusCode === 410) {
-              await deleteDbRecord('push_subscriptions', sub.id);
-            }
-          }
-        }
+        await sendPushNotificationsSafe(
+          cleanerSubs,
+          {
+            title: formatWatchText(`Mulai 15m: ${task.areaName || 'Area'}`, 44),
+            body: formatWatchText(`Jadwal ${task.scheduledTime} WIB • Ceklist kebersihan segera dimulai.`, 136),
+            tag: `task-reminder-${task.id}`,
+            badgeCount: 1,
+            vibrate: [200, 100, 200],
+            data: { url: `/?tab=ceklist&taskId=${task.id}` },
+          },
+          { urgency: 'high', ttl: 3600, topic: `rem-${task.id}` }
+        );
 
         await addAuditLog({
           action: 'TASK_REMINDER_SENT',
@@ -2957,28 +3135,18 @@ async function runTaskNotificationScheduler() {
             (s.userId === task.cleanerId || supervisorIds.has(s.userId) || (s.projectId === projectId && s.role === 'supervisor'))
         );
 
-        const payload = JSON.stringify({
-          title: 'Ceklist Terlambat',
-          body: `${task.areaName || 'Area'} belum dikerjakan sejak ${task.scheduledTime} WIB (${task.cleanerName}).`,
-          icon: '/icons/icon-192.png',
-          badge: '/icons/badge-72.png',
-          tag: `task-late-${task.id}`,
-          requireInteraction: true,
-          badgeCount: 1,
-          renotify: true,
-          vibrate: [200, 100, 200],
-          data: { url: `/?tab=ceklist&taskId=${task.id}` },
-        });
-
-        for (const sub of targetSubs) {
-          try {
-            await webpush.sendNotification({ endpoint: sub.endpoint, keys: sub.keys }, payload);
-          } catch (err: any) {
-            if (err.statusCode === 404 || err.statusCode === 410) {
-              await deleteDbRecord('push_subscriptions', sub.id);
-            }
-          }
-        }
+        await sendPushNotificationsSafe(
+          targetSubs,
+          {
+            title: formatWatchText(`Terlambat: ${task.areaName || 'Area'}`, 44),
+            body: formatWatchText(`Belum dikerjakan sejak ${task.scheduledTime} WIB (${task.cleanerName || 'Petugas'}).`, 136),
+            tag: `task-late-${task.id}`,
+            badgeCount: 1,
+            vibrate: [260, 90, 260, 90, 320],
+            data: { url: `/?tab=ceklist&taskId=${task.id}` },
+          },
+          { urgency: 'high', ttl: 3600, topic: `late-${task.id}` }
+        );
 
         await addAuditLog({
           action: 'TASK_LATE_ALERT_SENT',
@@ -3019,28 +3187,18 @@ async function runTaskNotificationScheduler() {
             (supervisorIds.has(s.userId) || s.projectId === projectId)
         );
 
-        const payload = JSON.stringify({
-          title: 'Ceklist Terlewat (Missed)',
-          body: `${task.areaName || 'Area'} melewati batas waktu (${task.deadlineTime || 'Selesai'}) tanpa penyelesaian.`,
-          icon: '/icons/icon-192.png',
-          badge: '/icons/badge-72.png',
-          tag: `task-missed-${task.id}`,
-          requireInteraction: true,
-          badgeCount: 1,
-          renotify: true,
-          vibrate: [200, 100, 200],
-          data: { url: `/?tab=ceklist&taskId=${task.id}` },
-        });
-
-        for (const sub of targetSubs) {
-          try {
-            await webpush.sendNotification({ endpoint: sub.endpoint, keys: sub.keys }, payload);
-          } catch (err: any) {
-            if (err.statusCode === 404 || err.statusCode === 410) {
-              await deleteDbRecord('push_subscriptions', sub.id);
-            }
-          }
-        }
+        await sendPushNotificationsSafe(
+          targetSubs,
+          {
+            title: formatWatchText(`Terlewat: ${task.areaName || 'Area'}`, 44),
+            body: formatWatchText(`Lewat batas waktu ${task.deadlineTime || 'Selesai'} WIB tanpa penyelesaian.`, 136),
+            tag: `task-missed-${task.id}`,
+            badgeCount: 1,
+            vibrate: [260, 90, 260, 90, 320],
+            data: { url: `/?tab=ceklist&taskId=${task.id}` },
+          },
+          { urgency: 'high', ttl: 3600, topic: `miss-${task.id}` }
+        );
 
         await addAuditLog({
           action: 'TASK_MISSED_ALERT_SENT',

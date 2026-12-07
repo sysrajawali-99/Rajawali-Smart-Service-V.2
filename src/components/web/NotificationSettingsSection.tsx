@@ -17,13 +17,20 @@ import {
   MessageSquareWarning,
   Award,
   Wrench,
+  Watch,
+  Vibrate,
 } from 'lucide-react';
 import {
   checkPushSupport,
   subscribeToWebPush,
   unsubscribeFromWebPush,
   triggerTestPushNotification,
+  triggerSmartwatchTestNotification,
+  getSmartwatchPreferences,
+  saveSmartwatchPreferencesLocal,
   type PushStatus,
+  type SmartwatchPreferences,
+  type WatchVibrationProfile,
 } from '../../services/pushNotificationService';
 import { useCleaning } from '../../context/CleaningContext';
 import { getAuthHeaders } from '../../services/apiService';
@@ -42,11 +49,14 @@ export const NotificationSettingsSection: React.FC = () => {
 
   const [isLoading, setIsLoading] = useState(false);
   const [testResult, setTestResult] = useState<{ success: boolean; message: string } | null>(null);
+  const [watchTestResult, setWatchTestResult] = useState<{ success: boolean; message: string } | null>(null);
+  const [isTestingWatch, setIsTestingWatch] = useState(false);
   const [preferences, setPreferences] = useState({
     reminder15Min: true,
     alertLate: true,
     alertMissed: true,
   });
+  const [watchPrefs, setWatchPrefs] = useState<SmartwatchPreferences>(() => getSmartwatchPreferences());
   const [isSavingPref, setIsSavingPref] = useState(false);
 
   const refreshStatus = async () => {
@@ -69,6 +79,16 @@ export const NotificationSettingsSection: React.FC = () => {
             alertLate: data.alertLate !== false,
             alertMissed: data.alertMissed !== false,
           });
+          const mergedWatch = saveSmartwatchPreferencesLocal({
+            smartwatchSyncEnabled: data.smartwatchSyncEnabled !== false,
+            compactWatchFormat: data.compactWatchFormat !== false,
+            mirrorWhenAppOpen: data.mirrorWhenAppOpen !== false,
+            vibrationProfile:
+              data.vibrationProfile === 'urgent' || data.vibrationProfile === 'gentle'
+                ? data.vibrationProfile
+                : 'standard',
+          });
+          setWatchPrefs(mergedWatch);
         }
       })
       .catch(() => {});
@@ -105,11 +125,14 @@ export const NotificationSettingsSection: React.FC = () => {
     setTestResult(null);
 
     try {
-      const res = await triggerTestPushNotification();
+      const res = await triggerTestPushNotification({
+        vibrationProfile: watchPrefs.vibrationProfile,
+        projectName: activeProject?.name,
+      });
       if (res.success) {
         setTestResult({
           success: true,
-          message: 'Notifikasi uji berhasil dikirim ke perangkat Anda! Periksa bilah notifikasi sistem.',
+          message: 'Notifikasi uji berhasil dikirim ke perangkat Anda! Periksa bilah notifikasi sistem atau smartwatch.',
         });
       } else {
         setTestResult({
@@ -119,6 +142,18 @@ export const NotificationSettingsSection: React.FC = () => {
       }
     } finally {
       setIsLoading(false);
+    }
+  };
+
+  const handleSendSmartwatchTest = async () => {
+    setIsTestingWatch(true);
+    setWatchTestResult(null);
+    try {
+      const res = await triggerSmartwatchTestNotification(activeProject?.name);
+      setWatchTestResult(res);
+      await refreshStatus();
+    } finally {
+      setIsTestingWatch(false);
     }
   };
 
@@ -134,7 +169,26 @@ export const NotificationSettingsSection: React.FC = () => {
           'Content-Type': 'application/json',
           ...getAuthHeaders(),
         },
-        body: JSON.stringify(next),
+        body: JSON.stringify({ ...next, ...watchPrefs }),
+      });
+    } finally {
+      setIsSavingPref(false);
+    }
+  };
+
+  const handleUpdateWatchPref = async (patch: Partial<SmartwatchPreferences>) => {
+    const nextWatch = saveSmartwatchPreferencesLocal(patch);
+    setWatchPrefs(nextWatch);
+    setIsSavingPref(true);
+
+    try {
+      await fetch('/api/push/preferences', {
+        method: 'PUT',
+        headers: {
+          'Content-Type': 'application/json',
+          ...getAuthHeaders(),
+        },
+        body: JSON.stringify({ ...preferences, ...nextWatch }),
       });
     } finally {
       setIsSavingPref(false);
@@ -598,6 +652,205 @@ export const NotificationSettingsSection: React.FC = () => {
               />
               <div className="w-10 h-6 bg-slate-200 peer-focus:outline-hidden rounded-full peer peer-checked:after:translate-x-full peer-checked:after:border-white after:content-[''] after:absolute after:top-[2px] after:left-[2px] after:bg-white after:border-slate-300 after:border after:rounded-full after:h-5 after:w-5 after:transition-all peer-checked:bg-sky-600"></div>
             </label>
+          </div>
+        </div>
+      </div>
+
+      {/* Universal Cross-OS Smartwatch Notification Support Card */}
+      <div className="bg-white rounded-2xl border border-slate-200 p-5 shadow-xs space-y-4">
+        <div className="border-b border-slate-100 pb-3 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+          <div className="flex items-start gap-3">
+            <div className="w-10 h-10 rounded-xl bg-emerald-50 border border-emerald-200 flex items-center justify-center shrink-0">
+              <Watch className="w-5 h-5 text-emerald-600" />
+            </div>
+            <div>
+              <h4 className="text-sm font-bold text-slate-800 flex items-center gap-2 flex-wrap">
+                Dukungan Notifikasi Smartwatch (Semua OS)
+                {pushStatus.permission === 'granted' && watchPrefs.smartwatchSyncEnabled ? (
+                  <span className="px-2 py-0.5 rounded-full bg-emerald-50 text-emerald-700 text-[10px] font-bold border border-emerald-200">
+                    Siap Mirror ke Smartwatch
+                  </span>
+                ) : (
+                  <span className="px-2 py-0.5 rounded-full bg-amber-50 text-amber-700 text-[10px] font-bold border border-amber-200">
+                    {pushStatus.permission === 'denied' ? 'Izin Browser Diblokir' : 'Perlu Izin Notifikasi'}
+                  </span>
+                )}
+              </h4>
+              <p className="text-xs text-slate-500 mt-0.5 leading-relaxed">
+                Mengirim alert operasional melalui kanal notifikasi sistem OS berprioritas tinggi agar otomatis terbaca dan bergetar di Wear OS, Apple Watch (watchOS), Galaxy Watch (Tizen/Wear OS), Huawei (HarmonyOS), Amazfit (Zepp OS), Xiaomi, Garmin, dan Fitbit saat ponsel tidak dilihat.
+              </p>
+            </div>
+          </div>
+
+          <button
+            type="button"
+            onClick={handleSendSmartwatchTest}
+            disabled={isTestingWatch}
+            className="px-3.5 py-2 bg-emerald-600 hover:bg-emerald-700 active:bg-emerald-800 disabled:opacity-50 text-white text-xs font-semibold rounded-xl shadow-xs transition-colors cursor-pointer flex items-center justify-center gap-1.5 shrink-0"
+          >
+            {isTestingWatch ? (
+              <RefreshCw className="w-3.5 h-3.5 animate-spin" />
+            ) : (
+              <Watch className="w-3.5 h-3.5" />
+            )}
+            Uji Notifikasi ke Smartwatch
+          </button>
+        </div>
+
+        {watchTestResult && (
+          <div
+            className={`p-3 rounded-xl border text-xs flex items-start gap-2 ${
+              watchTestResult.success
+                ? 'bg-emerald-50 border-emerald-200 text-emerald-800'
+                : 'bg-rose-50 border-rose-200 text-rose-800'
+            }`}
+          >
+            {watchTestResult.success ? (
+              <CheckCircle2 className="w-4 h-4 text-emerald-600 shrink-0 mt-0.5" />
+            ) : (
+              <AlertTriangle className="w-4 h-4 text-rose-600 shrink-0 mt-0.5" />
+            )}
+            <p className="leading-relaxed">{watchTestResult.message}</p>
+          </div>
+        )}
+
+        <div className="space-y-3">
+          {/* 1. Sinkronkan ke Smartwatch */}
+          <div className="p-3.5 bg-slate-50 rounded-xl border border-slate-200/80 flex items-center justify-between gap-4">
+            <div className="space-y-0.5">
+              <p className="text-xs font-bold text-slate-800">
+                Mirror Alert Operasional ke Kanal Smartwatch (OS Notification)
+              </p>
+              <p className="text-[11px] text-slate-500 leading-relaxed">
+                Meneruskan peringatan komplain, kerusakan, ceklist terlewat, dan deadline ke Service Worker OS agar smartwatch bergetar meski layar ponsel mati atau sedang di saku.
+              </p>
+            </div>
+            <label className="relative inline-flex items-center cursor-pointer shrink-0">
+              <input
+                type="checkbox"
+                checked={watchPrefs.smartwatchSyncEnabled}
+                onChange={() =>
+                  handleUpdateWatchPref({ smartwatchSyncEnabled: !watchPrefs.smartwatchSyncEnabled })
+                }
+                className="sr-only peer"
+              />
+              <div className="w-10 h-6 bg-slate-200 peer-focus:outline-hidden rounded-full peer peer-checked:after:translate-x-full peer-checked:after:border-white after:content-[''] after:absolute after:top-[2px] after:left-[2px] after:bg-white after:border-slate-300 after:border after:rounded-full after:h-5 after:w-5 after:transition-all peer-checked:bg-emerald-600"></div>
+            </label>
+          </div>
+
+          {/* 2. Format Ringkas Layar Smartwatch */}
+          <div className="p-3.5 bg-slate-50 rounded-xl border border-slate-200/80 flex items-center justify-between gap-4">
+            <div className="space-y-0.5">
+              <p className="text-xs font-bold text-slate-800">
+                Format Teks Ringkas Layar Jam (38–47mm Readable)
+              </p>
+              <p className="text-[11px] text-slate-500 leading-relaxed">
+                Menampilkan jenis alert, nama proyek, dan lokasi area di baris awal agar langsung terbaca utuh di layar smartwatch tanpa terpotong.
+              </p>
+            </div>
+            <label className="relative inline-flex items-center cursor-pointer shrink-0">
+              <input
+                type="checkbox"
+                checked={watchPrefs.compactWatchFormat}
+                onChange={() =>
+                  handleUpdateWatchPref({ compactWatchFormat: !watchPrefs.compactWatchFormat })
+                }
+                className="sr-only peer"
+              />
+              <div className="w-10 h-6 bg-slate-200 peer-focus:outline-hidden rounded-full peer peer-checked:after:translate-x-full peer-checked:after:border-white after:content-[''] after:absolute after:top-[2px] after:left-[2px] after:bg-white after:border-slate-300 after:border after:rounded-full after:h-5 after:w-5 after:transition-all peer-checked:bg-emerald-600"></div>
+            </label>
+          </div>
+
+          {/* 3. Tetap Mirror Saat Aplikasi Terbuka */}
+          <div className="p-3.5 bg-slate-50 rounded-xl border border-slate-200/80 flex items-center justify-between gap-4">
+            <div className="space-y-0.5">
+              <p className="text-xs font-bold text-slate-800">
+                Tetap Kirim ke Jam Saat Aplikasi Terbuka / Layar Redup
+              </p>
+              <p className="text-[11px] text-slate-500 leading-relaxed">
+                Memastikan jam tangan tetap menerima getaran saat aplikasi masih terbuka di ponsel yang dimasukkan ke saku atau tas.
+              </p>
+            </div>
+            <label className="relative inline-flex items-center cursor-pointer shrink-0">
+              <input
+                type="checkbox"
+                checked={watchPrefs.mirrorWhenAppOpen}
+                onChange={() =>
+                  handleUpdateWatchPref({ mirrorWhenAppOpen: !watchPrefs.mirrorWhenAppOpen })
+                }
+                className="sr-only peer"
+              />
+              <div className="w-10 h-6 bg-slate-200 peer-focus:outline-hidden rounded-full peer peer-checked:after:translate-x-full peer-checked:after:border-white after:content-[''] after:absolute after:top-[2px] after:left-[2px] after:bg-white after:border-slate-300 after:border after:rounded-full after:h-5 after:w-5 after:transition-all peer-checked:bg-emerald-600"></div>
+            </label>
+          </div>
+
+          {/* 4. Pola Getar Haptic Smartwatch */}
+          <div className="p-3.5 bg-slate-50 rounded-xl border border-slate-200/80 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+            <div className="space-y-0.5">
+              <p className="text-xs font-bold text-slate-800 flex items-center gap-1.5">
+                <Vibrate className="w-3.5 h-3.5 text-emerald-600" />
+                Pola Getar & Prioritas Haptic
+              </p>
+              <p className="text-[11px] text-slate-500">
+                Mengatur ritme getaran notifikasi dan sinyal <code>Urgency: high</code> agar menembus mode hemat daya ponsel.
+              </p>
+            </div>
+            <div className="flex items-center gap-1.5 shrink-0">
+              {(
+                [
+                  { id: 'gentle', label: 'Lembut' },
+                  { id: 'standard', label: 'Standar' },
+                  { id: 'urgent', label: 'Intensif' },
+                ] as { id: WatchVibrationProfile; label: string }[]
+              ).map((opt) => (
+                <button
+                  key={opt.id}
+                  type="button"
+                  onClick={() => handleUpdateWatchPref({ vibrationProfile: opt.id })}
+                  className={`px-3 py-1.5 rounded-lg text-xs font-semibold transition-all cursor-pointer border ${
+                    watchPrefs.vibrationProfile === opt.id
+                      ? 'bg-emerald-600 text-white border-emerald-600 shadow-xs'
+                      : 'bg-white text-slate-600 border-slate-200 hover:bg-slate-100'
+                  }`}
+                >
+                  {opt.label}
+                </button>
+              ))}
+            </div>
+          </div>
+        </div>
+
+        {/* Cross-OS Smartwatch Compatibility Guide */}
+        <div className="pt-2 space-y-2.5">
+          <p className="text-xs font-bold text-slate-700 flex items-center gap-1.5">
+            <Info className="w-3.5 h-3.5 text-sky-600" />
+            Panduan Sinkronisasi per Sistem Operasi Smartwatch
+          </p>
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5 text-[11px]">
+            <div className="p-3 bg-slate-50 rounded-xl border border-slate-200 space-y-1">
+              <p className="font-bold text-slate-800">Android • Wear OS & Galaxy Watch (Tizen/OneUI)</p>
+              <p className="text-slate-600 leading-relaxed">
+                Install aplikasi sebagai PWA melalui Chrome/Edge, lalu buka aplikasi pendamping (<strong>Wear OS / Galaxy Wearable</strong>) → <em>Notifikasi</em> → aktifkan <strong>JTI Smart</strong> atau browser Anda.
+              </p>
+            </div>
+            <div className="p-3 bg-slate-50 rounded-xl border border-slate-200 space-y-1">
+              <p className="font-bold text-slate-800">iPhone • Apple Watch (watchOS)</p>
+              <p className="text-slate-600 leading-relaxed">
+                Wajib <strong>Tambahkan ke Layar Utama (Add to Home Screen)</strong> di Safari iOS 16.4+, izinkan Web Push dari ikon PWA, lalu aktifkan mirror notifikasi <strong>JTI Smart</strong> di aplikasi <em>Watch</em> iPhone.
+              </p>
+            </div>
+            <div className="p-3 bg-slate-50 rounded-xl border border-slate-200 space-y-1">
+              <p className="font-bold text-slate-800">Huawei HarmonyOS & Honor</p>
+              <p className="text-slate-600 leading-relaxed">
+                Buka aplikasi <strong>Huawei Health</strong> → <em>Perangkat → Notifikasi</em> → centang <strong>JTI Smart / Chrome</strong> agar alert otomatis diteruskan ke jam.
+              </p>
+            </div>
+            <div className="p-3 bg-slate-50 rounded-xl border border-slate-200 space-y-1">
+              <p className="font-bold text-slate-800">Amazfit (Zepp OS), Xiaomi (HyperOS), Garmin & Fitbit</p>
+              <p className="text-slate-600 leading-relaxed">
+                Buka aplikasi pendamping (<strong>Zepp / Mi Fitness / Garmin Connect / Fitbit</strong>) → <em>App Alerts / Notifikasi Aplikasi</em> → aktifkan <strong>JTI Smart / Browser</strong>.
+              </p>
+            </div>
           </div>
         </div>
       </div>

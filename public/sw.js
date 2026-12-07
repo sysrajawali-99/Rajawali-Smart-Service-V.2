@@ -1,6 +1,6 @@
 // JTI Smart / Smart Cleaning Operations - Progressive Web App Service Worker
 // Versioned cache with current timestamp for reliable cache invalidation
-const CACHE_VERSION = 'jti-smart-v2026-11-25-r3';
+const CACHE_VERSION = 'jti-smart-v2026-12-07-sw1';
 const STATIC_CACHE = `jti-static-${CACHE_VERSION}`;
 const ASSET_CACHE = `jti-assets-${CACHE_VERSION}`;
 
@@ -211,26 +211,43 @@ self.addEventListener('push', (event) => {
     }
   }
 
-  // 2. Opsi Notifikasi Pop-Up Persisten
-  // requireInteraction: true membuat pop-up sistem operasi TETAP TERLIHAT di layar sampai diklik/ditutup pengguna
+  // 2. Opsi Notifikasi Lintas OS & Smartwatch
+  // silent: false + renotify: true + tag unik memastikan smartwatch (Wear OS, watchOS, HarmonyOS, Zepp OS, Garmin, Tizen) bergetar & menampilkan kartu notifikasi
+  const normalizedActions = Array.isArray(data.actions) && data.actions.length > 0
+    ? data.actions.slice(0, 2).map((act) => ({
+        action: act.action || 'open',
+        title: String(act.title || 'Buka').slice(0, 20),
+      }))
+    : [
+        { action: 'open', title: 'Buka' },
+        { action: 'close', title: 'Tutup' },
+      ];
+
   const notificationOptions = {
     body: data.body,
     icon: data.icon || '/icons/icon-192.png',
     badge: data.badge || '/icons/badge-72.png',
     tag: data.tag || `sco-${Date.now()}`,
-    requireInteraction: true, // Pop-up tetap bertahan di layar (tidak hilang otomatis)
-    renotify: true,
+    requireInteraction: data.requireInteraction !== false,
+    renotify: data.renotify !== false,
     silent: false,
-    vibrate: [200, 100, 200, 100, 200], // Pola getar agar terasa saat ponsel di kantong
-    timestamp: Date.now(),
+    vibrate: Array.isArray(data.vibrate) ? data.vibrate : [220, 100, 220, 100, 280],
+    timestamp: typeof data.timestamp === 'number' ? data.timestamp : Date.now(),
     data: data.data || { url: '/' },
-    actions: data.actions || [
-      { action: 'open', title: 'Buka Aplikasi' },
-      { action: 'close', title: 'Tutup' },
-    ],
+    actions: normalizedActions,
   };
 
-  const showNotificationPromise = self.registration.showNotification(data.title, notificationOptions);
+  const basicFallbackOptions = {
+    body: data.body,
+    icon: data.icon || '/icons/icon-192.png',
+    badge: data.badge || '/icons/badge-72.png',
+    tag: data.tag || `sco-${Date.now()}`,
+    data: data.data || { url: '/' },
+  };
+
+  const showNotificationPromise = self.registration
+    .showNotification(data.title, notificationOptions)
+    .catch(() => self.registration.showNotification(data.title, basicFallbackOptions));
 
   // Broadcast notifikasi ke seluruh window yang sedang aktif jika ada
   const broadcastPromise = self.clients.matchAll({ type: 'window', includeUncontrolled: true }).then((clients) => {
@@ -255,14 +272,21 @@ self.addEventListener('notificationclick', (event) => {
     return;
   }
 
-  const targetUrl = (event.notification.data && event.notification.data.url) || '/';
+  const notifData = event.notification.data || {};
+  const targetUrl = notifData.url || '/';
 
   event.waitUntil(
     clients.matchAll({ type: 'window', includeUncontrolled: true }).then((windowClients) => {
-      // Focus existing window if open
+      // Focus existing window if open & navigate cleanly inside SPA
       for (const client of windowClients) {
         if (client.url.includes(self.location.origin) && 'focus' in client) {
-          client.navigate(targetUrl);
+          try {
+            client.postMessage({
+              type: 'NOTIFICATION_NAVIGATE',
+              url: targetUrl,
+              data: notifData,
+            });
+          } catch {}
           return client.focus();
         }
       }

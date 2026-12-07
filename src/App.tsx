@@ -161,7 +161,7 @@ const MainLayout: React.FC = () => {
     setAppBadgeCount(totalBadges);
   }, [isAuthenticated, tasks, complaints]);
 
-  // Listen to background push broadcasts from Service Worker when tab is open
+  // Listen to background push broadcasts & click navigation from Service Worker when tab is open
   React.useEffect(() => {
     if (typeof window === 'undefined' || !('serviceWorker' in navigator)) return;
 
@@ -172,10 +172,21 @@ const MainLayout: React.FC = () => {
           triggerTopNotification({
             title: payload.title,
             message: payload.body || 'Pemberitahuan operasional baru diterima.',
-            category: 'new_complaint',
+            category: payload?.data?.category || 'new_complaint',
             targetTab: 'ceklist',
+            metaId: payload?.data?.metaId || payload?.tag,
+            fromPush: true,
           });
         }
+      } else if (event.data?.type === 'NOTIFICATION_NAVIGATE') {
+        try {
+          const targetUrl = String(event.data?.url || '/');
+          const parsed = new URL(targetUrl, window.location.origin);
+          const tabParam = parsed.searchParams.get('tab');
+          if (tabParam) {
+            setActiveTab(tabParam);
+          }
+        } catch {}
       }
     };
 
@@ -183,7 +194,7 @@ const MainLayout: React.FC = () => {
     return () => {
       navigator.serviceWorker.removeEventListener('message', handleSwMessage);
     };
-  }, []);
+  }, [setActiveTab]);
 
   // Proteksi Khusus Peran Klien: Klien HANYA bisa membuka KLIEN MODE & sub-menunya
   React.useEffect(() => {

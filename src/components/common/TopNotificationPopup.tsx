@@ -13,6 +13,10 @@ import {
 import { useCleaning } from '../../context/CleaningContext';
 import { onRecordChange } from '../../services/apiService';
 import { COLLECTIONS } from '../../services/apiService';
+import {
+  getSmartwatchPreferences,
+  showWatchFriendlyNotification,
+} from '../../services/pushNotificationService';
 
 export type TopPopupCategory =
   | 'checklist_overdue'     // Jadwal Ceklist Terlewat
@@ -33,6 +37,8 @@ export interface TopPopupItem {
   targetAreaId?: string;
   actionLabel?: string;
   metaId?: string;
+  fromPush?: boolean;
+  skipWatchMirror?: boolean;
 }
 
 // Gentle Web Audio tone for mobile & web
@@ -123,6 +129,31 @@ export const TopNotificationPopup: React.FC = () => {
     setPopups((prev) => [newPopup, ...prev.slice(0, 2)]);
     playNotificationTone(item.category);
     triggerHaptic(item.category);
+
+    // Mirror ke kanal notifikasi OS / Service Worker agar terbaca oleh seluruh jenis smartwatch
+    if (!item.fromPush && !item.skipWatchMirror && typeof document !== 'undefined') {
+      const watchPrefs = getSmartwatchPreferences();
+      const shouldMirror =
+        watchPrefs.smartwatchSyncEnabled &&
+        (document.hidden || watchPrefs.mirrorWhenAppOpen);
+
+      if (shouldMirror) {
+        const isUrgent =
+          item.category === 'new_complaint' ||
+          item.category === 'checklist_overdue' ||
+          item.category === 'damage_report';
+
+        showWatchFriendlyNotification({
+          title: item.title,
+          body: item.message,
+          projectName: newPopup.projectName,
+          tag: `sco-${item.category}-${item.metaId || Date.now()}`,
+          isUrgent,
+          url: `/?tab=${encodeURIComponent(item.targetTab || 'dashboard')}`,
+          onClick: () => handleOpenPopupAction(newPopup),
+        }).catch(() => {});
+      }
+    }
   };
 
   const removePopup = (id: string) => {

@@ -8,6 +8,7 @@ import {
   getUncheckedTodayMcpItems,
 } from '../../utils/mcpChecklist';
 import { getActiveAppIcon } from '../../utils/dynamicFavicon';
+import { showWatchFriendlyNotification } from '../../services/pushNotificationService';
 
 const ONE_HOUR_MS = 60 * 60 * 1000;
 const DATE_CHECK_INTERVAL_MS = 30 * 1000;
@@ -85,33 +86,23 @@ export const McpHourlyReminderMonitor: React.FC = () => {
         actionLabel: 'Buka ceklist',
         projectName: state.activeProject?.name,
         metaId: `mcp-hourly-${today.dateStr}-${now.getHours()}-${now.getMinutes()}-${now.getTime()}`,
+        skipWatchMirror: true,
       });
 
-      if (
-        typeof window !== 'undefined' &&
-        'Notification' in window &&
-        Notification.permission === 'granted'
-      ) {
-        try {
-          const notif = new Notification(title, {
-            body: summary.summaryText,
-            tag: `mcp-checklist-${today.dateStr}-${now.getHours()}`,
-            icon: getActiveAppIcon(state.companyProfile?.logoUrl),
-          });
-          notif.onclick = () => {
-            try {
-              window.focus();
-            } catch {}
-            if (summary.primaryAreaId) {
-              latestRef.current.setSelectedChecklistLocationId(summary.primaryAreaId);
-            }
-            latestRef.current.setActiveTab('ceklist');
-            notif.close();
-          };
-        } catch {
-          // Abaikan jika browser memblokir instance Notification di konteks tertentu
-        }
-      }
+      showWatchFriendlyNotification({
+        title: `Ceklist MCP (${unchecked.length} Area)`,
+        body: summary.summaryText,
+        tag: `mcp-checklist-${today.dateStr}-${now.getHours()}`,
+        icon: getActiveAppIcon(state.companyProfile?.logoUrl),
+        projectName: state.activeProject?.name,
+        url: '/?tab=ceklist',
+        onClick: () => {
+          if (summary.primaryAreaId) {
+            latestRef.current.setSelectedChecklistLocationId(summary.primaryAreaId);
+          }
+          latestRef.current.setActiveTab('ceklist');
+        },
+      }).catch(() => {});
     };
 
     // 1. Cek setiap 1 jam sekali selama aplikasi terbuka
